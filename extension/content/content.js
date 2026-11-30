@@ -57,10 +57,12 @@
     try { url = new URL(a.href); } catch { return; }
     if (!/^https?:$/.test(url.protocol)) return;
 
-    const linkDomain = baseDomain(url.hostname);
-    const shown = (a.textContent || "").trim();
-    const textDomain = (shown.match(/([a-z0-9-]+\.)+[a-z]{2,}/i) || [])[0];
-    const mismatchText = textDomain && baseDomain(textDomain) !== linkDomain;
+    // Redirect/tracking links (Google, Facebook, Outlook Safe Links…) point at a
+    // middleman; judge the real destination instead, or skip the text check.
+    const dest = unwrapRedirect(url);
+    const linkDomain = dest ? baseDomain(dest.hostname) : null;
+    const textDomain = claimedDomain(a);
+    const mismatchText = !!(textDomain && linkDomain && baseDomain(textDomain) !== linkDomain);
 
     if (!cache.has(a.href)) {
       cache.set(a.href, await chrome.runtime.sendMessage({ type: "scoreLink", url: a.href }).catch(() => null));
@@ -75,7 +77,7 @@
     const strong = document.createElement("strong");
     strong.textContent = expected ? `Caution: this link doesn't go to ${expected}.` : "Caution: this link looks suspicious.";
     const small = document.createElement("span");
-    small.textContent = `It goes to ${url.hostname}`;
+    small.textContent = `It goes to ${(dest || url).hostname}`;
     tip.append(strong, small);
     const r = a.getBoundingClientRect();
     tip.style.left = `${Math.min(window.innerWidth - 300, r.right + 8)}px`;
@@ -83,6 +85,42 @@
     tip.hidden = false;
     a.addEventListener("mouseleave", () => (tip.hidden = true), { once: true });
   });
+
+  // The domain a link's visible text claims to go to, or null.
+  // Uses innerText (keeps line breaks between elements, unlike textContent, which
+  // glued "site.com" + "https://site.com › page" into "site.comhttps") and only
+  // accepts a domain that ends at a real boundary.
+  function claimedDomain(a) {
+    const text = (a.innerText || a.textContent || "").toLowerCase();
+    const re = /(?:^|[\s(\[<"'])(?:https?:\/\/)?(?:www\.)?((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24})(?=$|[\s\/:?#)\]>"',›»|]|\.(?:\s|$))/g;
+    let m, found = null;
+    while ((m = re.exec(text))) {
+      const d = m[1];
+      if (/\.(png|jpe?g|gif|pdf|docx?|xlsx?|zip|exe|html?|php|js)$/.test(d)) continue; // file names, not sites
+      if (found && baseDomain(found) !== baseDomain(d)) return null; // text names several sites: don't guess
+      found = d;
+    }
+    return found;
+  }
+
+  const REDIRECTORS = [
+    { host: /(^|\.)google\.[a-z.]+$/, path: /^\/url$/, param: ["q", "url"] },
+    { host: /^l\.(facebook|instagram)\.com$/, param: ["u"] },
+    { host: /safelinks\.protection\.outlook\.com$/, param: ["url"] },
+    { host: /(^|\.)bing\.com$/, path: /^\/ck\//, param: null },
+    { host: /^(t\.co|lnkd\.in|bit\.ly|tinyurl\.com|ow\.ly|buff\.ly)$/, param: null },
+  ];
+  // Real destination of a redirect link; null if it can't be known from the URL.
+  function unwrapRedirect(u) {
+    const r = REDIRECTORS.find((r) => r.host.test(u.hostname) && (!r.path || r.path.test(u.pathname)));
+    if (!r) return u;
+    if (!r.param) return null;
+    for (const p of r.param) {
+      const v = u.searchParams.get(p);
+      if (v) { try { return new URL(v); } catch {} }
+    }
+    return null;
+  }
 
   function debounce(fn, ms) {
     let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); };
